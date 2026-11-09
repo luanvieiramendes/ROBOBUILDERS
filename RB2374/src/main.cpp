@@ -4,20 +4,18 @@
  *  Projeto: RB2374
  *  Porta: COM7
  *
+ *  Placa: ESP32-WROOM32D-OLED096
+ *  OLED: SSD1306 128x64, I2C em 0x3C
+ *        SDA = GPIO5
+ *        SCL = GPIO4
+ *
  *  Testes executados:
  *   - Comunicacao serial (CP2102)
- *   - OLED I2C: detecta SDA/SCL e endereco automaticamente
+ *   - Inicializacao do OLED nos pinos fixos desta placa
  *   - CPU, flash, heap, MAC e SDK
  *   - WiFi: scan das redes
  *   - LED onboard (GPIO2) e botao BOOT (GPIO0)
  *   - Padroes de video do OLED
- *
- *  Pinagens I2C usadas por essas placas:
- *   - LilyGo / TTGO / Heltec .......... SDA=4,  SCL=15, RST=16
- *   - ESP32-WROOM32D-OLED096 .......... SDA=5,  SCL=4
- *   - ESP32 DevKit + OLED externo ..... SDA=21, SCL=22
- *
- *  O sketch testa essas combinacoes automaticamente.
  *
  *  Bibliotecas (Arduino IDE):
  *   - Adafruit SSD1306
@@ -34,40 +32,22 @@
 #include <stdarg.h>
 
 // ------------------------- Configuracao -------------------------
+// Valores fixos da placa validada (ESP32-WROOM32D-OLED096).
 #define SCREEN_WIDTH    128
 #define SCREEN_HEIGHT   64
-#define OLED_RST_PIN    16      // GPIO16 na maioria dessas placas
-#define LED_PIN         2       // LED onboard da maioria dos ESP32
-#define BOOT_BTN_PIN    0       // botao BOOT
+#define OLED_SDA        5
+#define OLED_SCL        4
+#define OLED_ADDR       0x3C
+#define OLED_RST_PIN    16
+#define LED_PIN         2
+#define BOOT_BTN_PIN    0
 #define SERIAL_BAUD     115200
 #define I2C_CLOCK       400000
 
-// Algumas Heltec WiFi Kit 32 usam GPIO21 como chave de energia do
-// OLED (Vext). Descomente a linha abaixo se o OLED nao for achado.
-// #define OLED_VEXT_PIN 21
-
-// ---------------------- Estruturas e globais --------------------
-struct I2CPair {
-  uint8_t sda;
-  uint8_t scl;
-  const char *name;
-};
-
-static const I2CPair I2C_CANDIDATES[] = {
-    {5, 4, "ESP32-WROOM32D-OLED096 (esta placa)"},
-    {4, 15, "LilyGo/TTGO/Heltec"},
-    {4, 5, "ESP32-WROOM32D (trocado)"},
-    {21, 22, "ESP32 padrao"},
-    {22, 21, "ESP32 padrao (trocado)"},
-    {15, 4, "TTGO (trocado)"},
-};
-
+// ----------------------------- Globais --------------------------
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST_PIN);
 
 bool oledOk = false;
-uint8_t oledAddr = 0;
-int8_t oledSda = -1;
-int8_t oledScl = -1;
 
 int16_t wifiCount = -1;
 char wifiBestSsid[33] = "--";
@@ -145,16 +125,6 @@ void blinkLed(uint8_t times) {
 }
 
 void pulseOledReset() {
-#ifdef OLED_VEXT_PIN
-  pinMode(OLED_VEXT_PIN, OUTPUT);
-  digitalWrite(OLED_VEXT_PIN, LOW);
-  delay(100);
-#endif
-
-  if (OLED_RST_PIN < 0) {
-    return;
-  }
-
   pinMode(OLED_RST_PIN, OUTPUT);
   digitalWrite(OLED_RST_PIN, HIGH);
   delay(10);
@@ -164,82 +134,30 @@ void pulseOledReset() {
   delay(50);
 }
 
-// ------------------------- Barramento I2C -----------------------
-bool scanBus(uint8_t sda, uint8_t scl, uint8_t &addr) {
-  Wire.begin(sda, scl);
+// ------------------------- OLED (pinos fixos) -------------------
+bool initOled() {
+  Wire.begin(OLED_SDA, OLED_SCL);
   Wire.setClock(100000);
   delay(5);
 
-  uint8_t found = 0;
-  uint8_t other = 0;
+  // Verifica se o display responde no endereco fixo 0x3C.
+  Wire.beginTransmission(OLED_ADDR);
+  if (Wire.endTransmission() != 0) {
+    oledOk = false;
+    return false;
+  }
 
-  for (uint8_t a = 0x08; a <= 0x77; a++) {
-    Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) {
-      if (a == 0x3C || a == 0x3D) {
-        found = a;
-      } else if (other == 0) {
-        other = a;
-      }
-    }
-    if ((a & 0x0F) == 0x0F) {
-      yield();
-    }
+  Wire.setClock(I2C_CLOCK);
+
+  // periphBegin=false: o barramento ja foi aberto com os pinos corretos.
+  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, true, false)) {
+    display.clearDisplay();
+    display.display();
+    oledOk = true;
+    return true;
   }
 
   Wire.end();
-
-  if (other) {
-    Serial.printf("    outro dispositivo em 0x%02X\n", other);
-  }
-  if (found) {
-    addr = found;
-  }
-  return found != 0;
-}
-
-bool detectOled(bool verbose) {
-  for (size_t i = 0; i < sizeof(I2C_CANDIDATES) / sizeof(I2C_CANDIDATES[0]);
-       i++) {
-    const I2CPair &c = I2C_CANDIDATES[i];
-
-    if (verbose) {
-      Serial.printf("  SDA=GPIO%u SCL=GPIO%u (%s)... ", (unsigned)c.sda,
-                    (unsigned)c.scl, c.name);
-    }
-
-    uint8_t addr = 0;
-    if (!scanBus(c.sda, c.scl, addr)) {
-      if (verbose) {
-        Serial.println("sem resposta");
-      }
-      continue;
-    }
-
-    if (verbose) {
-      Serial.printf("OLED em 0x%02X\n", addr);
-    }
-
-    oledSda = (int8_t)c.sda;
-    oledScl = (int8_t)c.scl;
-    oledAddr = addr;
-
-    // Reabre o barramento nos pinos encontrados. O ultimo parametro
-    // "false" impede a biblioteca de chamar Wire.begin() sem pinos.
-    Wire.begin(oledSda, oledScl);
-    Wire.setClock(I2C_CLOCK);
-
-    if (display.begin(SSD1306_SWITCHCAPVCC, oledAddr, true, false)) {
-      display.clearDisplay();
-      display.display();
-      oledOk = true;
-      return true;
-    }
-
-    Serial.println("    dispositivo respondeu, mas o SSD1306 nao inicializou");
-    Wire.end();
-  }
-
   oledOk = false;
   return false;
 }
@@ -269,8 +187,8 @@ void drawStatusPage() {
   display.drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, SSD1306_WHITE);
   drawHeader("ESP32 OLED TEST", "1/3");
 
-  oledPrintf(4, 15, "I2C: 0x%02X", oledAddr);
-  oledPrintf(4, 25, "SDA%u  SCL%u", (unsigned)oledSda, (unsigned)oledScl);
+  oledPrintf(4, 15, "I2C: 0x%02X", OLED_ADDR);
+  oledPrintf(4, 25, "SDA%u  SCL%u", (unsigned)OLED_SDA, (unsigned)OLED_SCL);
   oledPrintf(4, 35, "WiFi: %d redes", (int)wifiCount);
   oledPrintf(4, 45, "RAM: %lu KB",
              (unsigned long)(ESP.getFreeHeap() / 1024UL));
@@ -482,7 +400,7 @@ bool scanWiFi() {
 void printHelp() {
   Serial.println("Comandos disponiveis:");
   Serial.println("  h/? - esta ajuda");
-  Serial.println("  i   - re-escanear I2C e reinicializar o OLED");
+  Serial.println("  i   - reinicializar o OLED");
   Serial.println("  w   - re-escanear redes WiFi");
   Serial.println("  b   - piscar o LED onboard");
   Serial.println("  d   - executar padroes de teste no display");
@@ -497,8 +415,7 @@ void printStatus() {
 
   Serial.printf("OLED: %s", oledOk ? "OK" : "nao encontrado");
   if (oledOk) {
-    Serial.printf(" (0x%02X, SDA=%d, SCL=%d)", oledAddr, (int)oledSda,
-                  (int)oledScl);
+    Serial.printf(" (0x%02X, SDA=%d, SCL=%d)", OLED_ADDR, OLED_SDA, OLED_SCL);
   }
   Serial.println();
 
@@ -542,21 +459,21 @@ void displayPatternTest() {
   Serial.println("Padroes de teste concluidos.");
 }
 
-void rescanI2C() {
-  Serial.println("Re-escaneando I2C...");
+void reinitOled() {
+  Serial.println("Reinicializando o OLED...");
   oledOk = false;
   Wire.end();
   delay(50);
 
   pulseOledReset();
 
-  if (detectOled(true)) {
+  if (initOled()) {
     initDisplayUi();
     screenPage = 0;
     drawPage();
     Serial.println("OLED reinicializado.");
   } else {
-    Serial.println("OLED nao encontrado no re-scan.");
+    Serial.println("OLED nao respondeu em 0x3C (SDA=GPIO5, SCL=GPIO4).");
   }
 }
 
@@ -578,7 +495,7 @@ void handleSerial() {
             printHelp();
             break;
           case 'i':
-            rescanI2C();
+            reinitOled();
             break;
           case 'w':
             scanWiFi();
@@ -677,15 +594,18 @@ void setup() {
   Serial.println("Resetando o OLED...");
   pulseOledReset();
 
-  Serial.println("Procurando OLED SSD1306 no barramento I2C...");
-  if (detectOled(true)) {
+  Serial.println("Inicializando OLED SSD1306...");
+  Serial.printf("  SDA=GPIO%d, SCL=GPIO%d, endereco=0x%02X\n", OLED_SDA,
+                OLED_SCL, OLED_ADDR);
+  if (initOled()) {
     Serial.printf("OLED OK: endereco 0x%02X, SDA=GPIO%d, SCL=GPIO%d\n",
-                  oledAddr, (int)oledSda, (int)oledScl);
+                  OLED_ADDR, OLED_SDA, OLED_SCL);
     initDisplayUi();
     oledBootTest();
   } else {
-    Serial.println("OLED NAO encontrado. Teste continua apenas via serial.");
-    Serial.println("Verifique os pinos SDA/SCL e o endereco 0x3C/0x3D.");
+    Serial.println("OLED NAO respondeu. Teste continua apenas via serial.");
+    Serial.printf("Verifique SDA=GPIO%d, SCL=GPIO%d e o endereco 0x%02X.\n",
+                  OLED_SDA, OLED_SCL, OLED_ADDR);
   }
 
   Serial.println();
@@ -711,7 +631,7 @@ void setup() {
 
   Serial.println();
   Serial.println("Teste inicial concluido.");
-  Serial.println("Comandos: h=ajuda i=I2C w=WiFi b=LED d=display s=status r=reset");
+  Serial.println("Comandos: h=ajuda i=OLED w=WiFi b=LED d=display s=status r=reset");
   Serial.println();
 }
 

@@ -4,8 +4,9 @@ Documentação do firmware de teste para a placa ESP32 com display OLED integrad
 conectada à porta serial **COM7**.
 
 > **Status:** validado em 09/11/2026. O firmware foi compilado, gravado pela
-> COM7 e executado na placa. O OLED foi detectado e inicializado, as telas foram
-> exibidas, o scan WiFi funcionou e os comandos seriais responderam.
+> COM7 e executado na placa. O OLED foi inicializado nos pinos fixos
+> **SDA=GPIO5 / SCL=GPIO4**, as telas foram exibidas, o scan WiFi funcionou e os
+> comandos seriais responderam.
 
 ---
 
@@ -37,15 +38,22 @@ Este projeto valida o funcionamento da placa ESP32 com OLED 0.96" integrado.
 O firmware executa uma sequência de testes de hardware e mantém uma interface
 de diagnóstico no display e no monitor serial.
 
-O principal diferencial é a **detecção automática do barramento I2C do OLED**.
-Essas placas são vendidas em várias versões com pinagens diferentes; em vez de
-exigir a configuração manual, o firmware testa as combinações mais comuns e
-identifica onde o display está conectado.
+O código é **específico para a placa validada**. Ele usa exclusivamente a
+pinagem confirmada durante os testes:
+
+| Sinal | Pino |
+|---|---|
+| SDA do OLED | **GPIO5** |
+| SCL do OLED | **GPIO4** |
+| Endereço I2C | **0x3C** |
+
+Não há varredura de outras pinagens nem suporte a placas diferentes. Se o
+hardware for trocado, os valores no início do código devem ser atualizados.
 
 ### Recursos testados
 
 - Comunicação serial USB (CP2102)
-- Detecção e inicialização do display SSD1306
+- Inicialização do display SSD1306 nos pinos fixos
 - Escrita e padrões de vídeo no OLED
 - Informações do chip, memória, flash e MAC
 - Scan de redes WiFi 2.4 GHz
@@ -72,25 +80,12 @@ identifica onde o display está conectado.
 | Endereço I2C do display | **0x3C** |
 | SDA do display | **GPIO5** |
 | SCL do display | **GPIO4** |
-| Reset do display | Não identificado no esquema; o firmware usa GPIO16 por compatibilidade |
+| Reset do display | Não identificado no esquema; o firmware pulsa GPIO16 |
 | LED onboard | Previsto no GPIO2; depende da placa |
 | Botão BOOT | GPIO0 |
 
 > A pinagem do OLED foi confirmada pelo próprio firmware durante o teste:
-> `SDA=GPIO5 SCL=GPIO4 ... OLED em 0x3C`.
-
-### Variantes de pinagem suportadas
-
-O firmware testa automaticamente as seguintes combinações:
-
-| Placa / variante | SDA | SCL | Reset |
-|---|---|---|---|
-| ESP32-WROOM32D-OLED096 (esta placa) | GPIO5 | GPIO4 | — |
-| LilyGo / TTGO / Heltec | GPIO4 | GPIO15 | GPIO16 |
-| ESP32 DevKit + OLED externo | GPIO21 | GPIO22 | — |
-
-A ordem de teste coloca a pinagem desta placa primeiro. As demais combinações
-são verificadas em seguida.
+> `SDA=GPIO5, SCL=GPIO4, endereco=0x3C`.
 
 ---
 
@@ -221,8 +216,8 @@ Para sair do monitor serial, use `Ctrl + C`.
 | Serial | Envia informações do chip e do sistema a 115200 baud | Texto legível no monitor |
 | Chip | Lê modelo, revisão, núcleos, clock, flash e heap | Dados coerentes com a placa |
 | MAC | Lê o MAC da interface WiFi | Endereço no formato `AA:BB:CC:DD:EE:FF` |
-| I2C | Varre endereços e pares SDA/SCL candidatos | OLED encontrado em `0x3C` ou `0x3D` |
-| OLED | Inicializa o SSD1306 e executa teste de pixels | Splash, telas e padrões visíveis |
+| OLED | Confere o ACK em `0x3C` e inicializa o SSD1306 | Display ligado e telas visíveis |
+| Vídeo | Executa splash, teste de pixels e telas rotativas | Conteúdo nítido no OLED |
 | WiFi | Inicia scan assíncrono e lista as redes | Lista de redes 2.4 GHz |
 | LED | Pisca o GPIO2 três vezes no boot | LED pisca, se existir na placa |
 | BOOT | Lê o GPIO0 com pull-up | Estado muda ao pressionar o botão |
@@ -240,7 +235,8 @@ setup()
   ├─ Lê chip, flash, heap e MAC
   ├─ Configura LED e botão BOOT
   ├─ Pulsa o reset do OLED (GPIO16)
-  ├─ Detecta o OLED (pares SDA/SCL + endereço 0x3C/0x3D)
+  ├─ Abre o I2C em SDA=GPIO5 / SCL=GPIO4
+  ├─ Confere o ACK no endereço 0x3C
   ├─ Inicializa o SSD1306
   ├─ Executa splash e teste de pixels
   ├─ Pisca o LED onboard
@@ -253,22 +249,18 @@ loop()
   └─ Envia heartbeat ao serial a cada 5 s
 ```
 
-### Detecção automática do OLED
+### Inicialização do OLED
 
-1. O firmware pulsa o GPIO16 (reset) antes de procurar o display.
-2. Para cada par `(SDA, SCL)` da lista `I2C_CANDIDATES`:
-   - abre o barramento com `Wire.begin(sda, scl)`;
-   - varre os endereços I2C de `0x08` a `0x77`;
-   - considera display apenas os endereços `0x3C` e `0x3D`;
-   - registra outros dispositivos encontrados, sem confundi-los com o OLED.
-3. Ao encontrar o endereço correto:
-   - reabre o barramento nos pinos detectados;
-   - chama `display.begin(..., periphBegin = false)` para a biblioteca não
-     reconfigurar os pinos;
-   - inicializa o SSD1306 e segue para o teste visual.
+1. O firmware pulsa o GPIO16 para resetar o display.
+2. Abre o barramento com `Wire.begin(5, 4)` em 100 kHz.
+3. Envia um ACK check para o endereço `0x3C`.
+4. Se o display responder, sobe o clock para 400 kHz e chama
+   `display.begin(..., periphBegin = false)`, pois o barramento já foi aberto
+   com os pinos corretos.
+5. Se o ACK ou a inicialização falhar, o firmware continua funcionando e
+   informa o erro no serial; os demais testes permanecem disponíveis.
 
-Se nenhum display for encontrado, o firmware continua funcionando e todos os
-testes restantes ficam disponíveis pelo serial.
+Não há varredura de outros endereços ou de outras combinações SDA/SCL.
 
 ### Loop principal
 
@@ -342,7 +334,7 @@ Digite uma letra e pressione **Enter**:
 | Comando | Ação |
 |---|---|
 | `h` ou `?` | Exibe a ajuda |
-| `i` | Reescaneia o I2C e reinicializa o OLED |
+| `i` | Reinicializa o OLED (reset + nova inicialização) |
 | `w` | Reescaneia as redes WiFi |
 | `b` | Pisca o LED onboard 5 vezes |
 | `d` | Executa os padrões de teste do display |
@@ -355,7 +347,7 @@ Exemplo:
 >>> s
 --- STATUS ---
 Uptime: 26 s
-Heap livre: 229904 bytes
+Heap livre: 229916 bytes
 OLED: OK (0x3C, SDA=5, SCL=4)
 WiFi: 9 redes, mais forte: ROBOBUILDERS (-44 dBm)
 BOOT: solto
@@ -380,8 +372,8 @@ Heap livre: 284260 bytes
 MAC WiFi: D4:E9:F4:E8:00:20
 
 Resetando o OLED...
-Procurando OLED SSD1306 no barramento I2C...
-  SDA=GPIO5 SCL=GPIO4 (ESP32-WROOM32D-OLED096 (esta placa))... OLED em 0x3C
+Inicializando OLED SSD1306...
+  SDA=GPIO5, SCL=GPIO4, endereco=0x3C
 OLED OK: endereco 0x3C, SDA=GPIO5, SCL=GPIO4
 
 Testando LED onboard (GPIO2)...
@@ -391,18 +383,18 @@ Botao BOOT (GPIO0): pressione para testar.
 === Teste de WiFi ===
 Escaneando redes...
 Redes encontradas: 8
-   1) Painel-Config                    RSSI  -54 dBm  canal  8  protegida
-   2) ROBOBUILDERS                     RSSI  -56 dBm  canal  8  protegida
-   3) <oculta>                         RSSI  -60 dBm  canal  8  protegida
+   1) Painel-Config                    RSSI  -39 dBm  canal  8  protegida
+   2) ROBOBUILDERS                     RSSI  -55 dBm  canal  8  protegida
+   3) <oculta>                         RSSI  -65 dBm  canal  8  protegida
    ...
-Rede mais forte: Painel-Config (-54 dBm)
-WiFi OK: 8 redes. Mais forte: Painel-Config (-54 dBm)
+Rede mais forte: Painel-Config (-39 dBm)
+WiFi OK: 8 redes. Mais forte: Painel-Config (-39 dBm)
 
 Teste inicial concluido.
-Comandos: h=ajuda i=I2C w=WiFi b=LED d=display s=status r=reset
+Comandos: h=ajuda i=OLED w=WiFi b=LED d=display s=status r=reset
 
-[6 s] heap=229904 WiFi=8 OLED=OK BOOT=solto
-[11 s] heap=229904 WiFi=8 OLED=OK BOOT=solto
+[6 s] heap=229916 WiFi=8 OLED=OK BOOT=solto
+[11 s] heap=229916 WiFi=8 OLED=OK BOOT=solto
 ```
 
 O heap livre cai depois do scan WiFi porque a pilha de rede aloca buffers.
@@ -417,48 +409,19 @@ As opções ficam no início de `src/main.cpp` e do arquivo `.ino`:
 | Macro | Valor padrão | Descrição |
 |---|---:|---|
 | `SCREEN_WIDTH` | 128 | Largura do display em pixels |
-| `SCREEN_HEIGHT` | 64 | Altura do display; use 32 para OLED 128x32 |
-| `OLED_RST_PIN` | 16 | Pino de reset do OLED; use `-1` se não existir |
+| `SCREEN_HEIGHT` | 64 | Altura do display |
+| `OLED_SDA` | 5 | GPIO SDA do OLED desta placa |
+| `OLED_SCL` | 4 | GPIO SCL do OLED desta placa |
+| `OLED_ADDR` | 0x3C | Endereço I2C do display |
+| `OLED_RST_PIN` | 16 | GPIO usado para resetar o OLED |
 | `LED_PIN` | 2 | GPIO do LED onboard |
 | `BOOT_BTN_PIN` | 0 | GPIO do botão BOOT |
 | `SERIAL_BAUD` | 115200 | Velocidade do monitor serial |
-| `I2C_CLOCK` | 400000 | Clock do barramento I2C após a detecção |
-| `OLED_VEXT_PIN` | desativado | Descomente e use 21 em placas Heltec com Vext |
+| `I2C_CLOCK` | 400000 | Clock do barramento após a detecção do ACK |
 
-### Exemplos de alteração
-
-**Display de 128x32:**
-
-```cpp
-#define SCREEN_HEIGHT 32
-```
-
-**Placa Heltec com alimentação do OLED no GPIO21:**
-
-```cpp
-#define OLED_VEXT_PIN 21
-```
-
-**Placa sem pino de reset do OLED:**
-
-```cpp
-#define OLED_RST_PIN -1
-```
-
-**Nova pinagem I2C:**
-
-Acrescente uma entrada à lista:
-
-```cpp
-static const I2CPair I2C_CANDIDATES[] = {
-    {5, 4, "ESP32-WROOM32D-OLED096 (esta placa)"},
-    // ...
-    {18, 19, "Minha placa personalizada"},
-};
-```
-
-A ordem da lista define a ordem dos testes. Coloque a pinagem conhecida no
-início para acelerar o boot.
+Os valores acima são os da placa validada. Eles não são configuráveis em tempo
+de execução e não há detecção automática de outras pinagens. Se o hardware for
+substituído, atualize as macros e o restante da documentação.
 
 > Se você usa os dois arquivos (`main.cpp` e `.ino`), aplique a mesma alteração
 > nos dois.
@@ -473,9 +436,9 @@ início para acelerar o boot.
 | COM7 não aparece | Driver CP210x ausente, cabo sem dados ou porta diferente | Instale o driver, troque o cabo e verifique `pio device list` |
 | Upload não conecta | Monitor serial aberto ou placa fora do modo de gravação | Feche o monitor/IDE, segure **BOOT** e tente novamente |
 | Upload falha em 921600 | Cabo ou conversor instável | Use **460800** ou **115200** |
-| OLED não encontrado | Pinagem diferente, Vext desligado ou reset incorreto | Veja o log, ative `OLED_VEXT_PIN` ou ajuste `OLED_RST_PIN` |
-| OLED encontrado, mas tela apagada | Reset, contraste ou alimentação | Verifique o log, o pino de reset e a alimentação do display |
-| Tela cortada ou embaralhada | `SCREEN_HEIGHT` incorreto ou controlador diferente | Use 32 para 128x32; confirme se o controlador é SSD1306 |
+| OLED não responde em 0x3C | Mau contato, alimentação ou reset | Confira SDA=GPIO5, SCL=GPIO4, 3V3/GND e a solda dos pinos |
+| OLED responde, mas tela apagada | Reset ou alimentação do display | Confira o GPIO16 e a alimentação do módulo |
+| Tela cortada ou embaralhada | Configuração de altura ou controlador diferente | Confirme `SCREEN_HEIGHT 64` e o controlador SSD1306 |
 | Scan WiFi retorna 0 redes | Nenhuma rede 2.4 GHz no alcance | Aproxime-se do roteador e execute `w` novamente |
 | LED não pisca | A placa não tem LED no GPIO2 | Não é falha do teste de OLED/WiFi; confira o esquema da placa |
 | BOOT não é detectado | Placa sem botão BOOT ou botão em outro GPIO | Ajuste `BOOT_BTN_PIN` ou ignore esse teste |
@@ -501,7 +464,7 @@ início para acelerar o boot.
 | Porta | COM7 |
 | Velocidade de upload | 460800 baud |
 | Uso de RAM | 14,5% (47.416 bytes de 327.680) |
-| Uso de flash | 76,3% (1.000.604 bytes de 1.310.720) |
+| Uso de flash | 76,3% (999.568 bytes de 1.310.720) |
 
 ---
 
@@ -511,14 +474,13 @@ início para acelerar o boot.
 - [x] Upload pela COM7
 - [x] Boot e saída serial a 115200 baud
 - [x] Leitura de chip, flash, heap e MAC
-- [x] Detecção do OLED em `0x3C`
-- [x] Pinagem I2C confirmada: SDA GPIO5 / SCL GPIO4
-- [x] Inicialização do SSD1306
+- [x] OLED inicializado em `0x3C`
+- [x] Pinagem fixa confirmada: SDA GPIO5 / SCL GPIO4
 - [x] Exibição das três telas no OLED
 - [x] Teste de pixels (branco, preto e inversão)
 - [x] Scan de redes WiFi
 - [x] Comando `s` (status)
-- [x] Comando `i` (re-scan I2C e reinicialização do OLED)
+- [x] Comando `i` (reinicialização do OLED)
 - [x] Comando `d` (padrões de vídeo)
 - [x] Comando `w` (re-scan WiFi)
 - [ ] LED do GPIO2 — depende de a placa possuir esse LED
@@ -551,13 +513,6 @@ O valor está em milissegundos.
 2. Implemente a função correspondente.
 3. Atualize a tabela de comandos neste README e a função `printHelp()`.
 
-### Adicionar suporte a outro display
-
-- Para controladores **SH1106**, use a biblioteca Adafruit SH110X ou U8g2.
-- Para displays maiores, ajuste `SCREEN_WIDTH` e `SCREEN_HEIGHT` e o endereço
-  I2C.
-- Para displays SPI, a inicialização e o barramento precisam ser alterados.
-
 ### Manter os dois arquivos sincronizados
 
 Sempre que alterar `src/main.cpp`, replique a mudança em
@@ -570,19 +525,18 @@ uma entrega.
 
 ## Observações e limitações
 
+- O firmware é específico para esta placa: **SDA=GPIO5, SCL=GPIO4, 0x3C**.
+  Não há varredura de outras pinagens nem suporte a múltiplas placas.
 - O scan WiFi é **passivo**: o firmware não se conecta a nenhuma rede e não
   armazena credenciais.
 - O teste do LED é opcional. Muitas placas ESP32 com OLED não possuem LED
   onboard no GPIO2.
-- O firmware pulsa o GPIO16 como reset do OLED por compatibilidade com as
-  variantes TTGO/Heltec. Nesta placa o display funcionou com essa configuração.
-  Se o GPIO16 for usado por outro periférico, defina `OLED_RST_PIN` como `-1`.
-- A varredura I2C testa diversos pinos. Se você conectar outros dispositivos
-  nesses pinos, remova da lista as combinações que não devem ser tocadas.
+- O firmware pulsa o GPIO16 como reset do OLED. Se o hardware for alterado,
+  confirme se esse pino continua disponível para essa função.
 - O firmware ocupa cerca de 76% da partição padrão de aplicação. Para incluir
   mais recursos, use uma partição maior (por exemplo, **Huge APP**).
-- O display desta placa é SSD1306 128x64. Um display 128x32 exige
-  `SCREEN_HEIGHT 32`; um controlador SH1106 exige outra biblioteca.
+- O display desta placa é SSD1306 128x64. Se o display for substituído por um
+  modelo diferente, o código precisa ser adaptado.
 - O código foi validado em um ambiente com redes 2.4 GHz visíveis. Ambientes
   sem redes 2.4 GHz podem fazer o scan retornar zero, o que não indica falha de
   hardware.
